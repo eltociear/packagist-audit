@@ -115,7 +115,8 @@ PATTERNS = {
          "desc": "include/require of a URL or data:/php://input stream, or eval() of fetched content",
          "view": "code", "needles": ["include", "require", "eval", "assert"],
          "regexes": [
-             _NB + r"(?:include|require)(?:_once)?\s*\(?\s*['\"](?:https?|ftp|data|php://input|expect)[:/]",
+             _NB + r"(?:include|require)(?:_once)?\s*\(?\s*['\"](?:(?:https?|ftp|expect)://|php://input|"
+             r"data:(?://)?[\w/+.-]*(?:;base64)?,[A-Za-z0-9+/=%]{8,})",
              _NB + r"(?:eval|assert)\s*\(\s*(?:['\"]\?>['\"]\s*\.\s*)?@?\s*(?:file_get_contents|curl_exec|stream_get_contents|fread|fgets)\s*\(\s*['\"]?(?:https?|ftp)://",
          ]},
         {"id": "download_execute", "name": "Download & Execute",
@@ -494,6 +495,19 @@ def _encoded_name_hits(code):
     return hits
 
 
+_SOCK_VAR_RE = re.compile(r"\$(\w+)\s*\.?=\s*(?:@\s*)?(?:(?:trim|rtrim|base64_decode|gzinflate)\s*\(\s*)*"
+                          r"(?:fgets|fread|socket_read|socket_recv|stream_get_line|stream_get_contents)\s*\(", re.I)
+
+
+def _socket_to_exec(skel):
+    """A variable read from a socket is passed straight to a command sink (C2 data flow)."""
+    for v in set(_SOCK_VAR_RE.findall(skel)):
+        if re.search(r"(?<![\w>:$])(?:exec|shell_exec|system|passthru|popen|proc_open|pcntl_exec|eval)\s*\(\s*"
+                     r"(?:(?:base64_decode|trim)\s*\(\s*)?\$" + re.escape(v) + r"\b", skel, re.I):
+            return True
+    return False
+
+
 def _match_rule(sev, pg, rx, view, code, skel, kind, path, lines, line_of, seen, local):
     pid = pg["id"]
     once = pid in LINE_ONCE
@@ -605,7 +619,7 @@ def _scan_text(text, path, findings, info, ctx, kind="php", ptype=""):
             "Opens a socket and pipes it through a spawned shell")
     # C2 loop: socket / HTTP polling whose payload reaches a command sink
     elif _G['SOCK_RE'](code, low) and _G['SOCK_READ_RE'](code, low) and _G['DYN_EXEC_RE'](skel, low) and \
-            re.search(r"\bwhile\s*\(\s*(?:true|1|!\s*feof)", code, re.I) and (blob or "decode_use" in ids or url_bad()):
+            re.search(r"\bwhile\s*\(\s*(?:true|1|!\s*feof)", code, re.I) and _socket_to_exec(skel):
         add("HIGH", "c2_loop", "Remote Command Loop",
             "Reads commands from a socket in a loop and executes them (RAT shape)")
     # dropper: (network | embedded blob | decoder) + write file + chmod + exec of a non-literal path
