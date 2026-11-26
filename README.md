@@ -74,7 +74,19 @@ Popular PHP packages call `eval()` (Twig, Blade, Smarty, proxy generators), `pro
 download recipes over the network. A scanner that scores those flags the dependencies everyone
 already has. Those are **capabilities**; risk comes from **combinations** and specific sinks.
 
-MEASURED_NUMBERS_PLACEHOLDER
+Measured on **2,062 popular Packagist packages**: a calibration set of 1,263 (the top 1,200
+plus every composer-plugin in the top 5,000) and a disjoint held-out set of 799, scanned once
+with frozen rules.
+
+| | Calibration (1,263) | Held-out (799) |
+| --- | --- | --- |
+| Context-free "dangerous PHP function" grep | 39.0% | 33.5% |
+| `packagist-audit` HIGH+ | 1 (a plugin that really pipes `curl … \| sh` at install time) | **2 (0.25%) blind**, 0 after a post-freeze fix |
+
+No package in either set looks malicious. 14 inert canaries modelled on real Packagist incidents
+(the phpass/ctx key theft, the 2023 account takeovers, the 2025 Laravel RAT-in-`autoload.files`
+packages, a plugin dropper, the classic `eval(base64_decode($_POST…))` webshell) all fire at the
+right severity.
 
 **Full results: [FINDINGS.md](FINDINGS.md).**
 
@@ -102,8 +114,8 @@ Packagist / Satis mirror with the same `p2/` layout), `PACKAGIST_AUDIT_IPV4=1` t
 GitHub `api.github.com/.../zipball` dists are fetched from `codeload.github.com` (same archive,
 no anonymous API rate limit). Runs on Python 3.9+ with only the standard library.
 
-Tests: `python3 -m unittest` (14 malicious canaries modelled on real incidents, 13 benign
-controls, metadata and unit checks).
+Tests: `python3 -m unittest` (14 malicious canaries, 13 benign controls, the 2023 takeover
+metadata canary, and unit checks for the lexer, context resolution and every calibration fix).
 
 ## Limitations
 
@@ -117,6 +129,8 @@ controls, metadata and unit checks).
   reachability from `activate()` is not computed.
 - The repository-change check compares owners across releases; an honest transfer to a new
   organisation will show up (MEDIUM) and needs a human look.
+- Test-named files outside `tests/` (`run-tests.php`, `*-test.inc`, `FooTest.php`) are skipped
+  unless something runs them (plugin, autoload.files, provider, script).
 
 ## Related
 
