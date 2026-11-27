@@ -88,6 +88,11 @@ No package in either set looks malicious. 14 inert canaries modelled on real Pac
 packages, a plugin dropper, the classic `eval(base64_decode($_POST…))` webshell) all fire at the
 right severity.
 
+**Recall on real malicious packages ([RECALL.md](RECALL.md)):** 3 real compromised commits
+(intercom-php 5.0.2 Mini Shai-Hulud x2, Laravel-Lang tag rewrite). 0.1.0 flagged none of them. 0.2.0
+flags all three, but the held-out one only after a post-held-out fix, so held-out recall is 0 / 1.
+Benign HIGH+ on a re-fetched 520 (all 86 plugins included): 1 before, 1 after (unchanged).
+
 **Full results: [FINDINGS.md](FINDINGS.md).**
 
 ## Usage
@@ -114,7 +119,7 @@ Packagist / Satis mirror with the same `p2/` layout), `PACKAGIST_AUDIT_IPV4=1` t
 GitHub `api.github.com/.../zipball` dists are fetched from `codeload.github.com` (same archive,
 no anonymous API rate limit). Runs on Python 3.9+ with only the standard library.
 
-Tests: `python3 -m unittest` (14 malicious canaries, 13 benign controls, the 2023 takeover
+Tests: `python3 -m unittest` (17 malicious canaries, 13 benign controls, the 2023 takeover
 metadata canary, and unit checks for the lexer, context resolution and every calibration fix).
 
 ## Limitations

@@ -501,6 +501,21 @@ def _encoded_name_hits(code):
         joined = "".join(_PIECE_RE.findall(m.group(0))).lower()
         if joined in DANGEROUS_FN:
             hits.append((m.start(), "split string forming %s()" % joined))
+    # junk-character padding stripped at runtime: f("z", "", "zbazsze64"."_zdzeczodze") (Godzilla shells)
+    for jm in re.finditer(r"\(\s*['\"]([^'\"\n]{1,3})['\"]\s*,\s*['\"]{2}\s*,\s*((?:['\"]\w{1,40}['\"]\s*\.?\s*){1,6})\)", code):
+        cand = "".join(_PIECE_RE.findall(jm.group(2))).replace(jm.group(1), "").lower()
+        if cand in DANGEROUS_FN or cand in ("str_replace", "create_function", "assert"):
+            hits.append((jm.start(), "padded string forming %s() (strips %r)" % (cand, jm.group(1))))
+            break
+    # strrev('ced').strrev('edo') ... : reversed fragments concatenated into a function name
+    if "strrev" in code:
+        for cm in re.finditer(r"(?:(?:strrev\s*\(\s*)?['\"]\w{1,20}['\"]\s*\)?\s*\.\s*){1,6}(?:strrev\s*\(\s*)?['\"]\w{1,20}['\"]\s*\)?", code, re.I):
+            out = ""
+            for tm in re.finditer(r"(strrev\s*\(\s*)?['\"](\w{1,20})['\"]", cm.group(0), re.I):
+                out += tm.group(2)[::-1] if tm.group(1) else tm.group(2)
+            if out.lower() in DANGEROUS_FN or out.lower() in ("base64_decode", "create_function", "rename", "wp_create_user"):
+                hits.append((cm.start(), "reversed fragments forming %s()" % out))
+                break
     return hits
 
 
@@ -642,6 +657,39 @@ def _scan_text(text, path, findings, info, ctx, kind="php", ptype=""):
         add("HIGH", "dropper", "Download & Execute (dropper)",
             "Shell script downloads a file, marks it executable and runs it%s" % (
                 " (fetches a JavaScript runtime: %s)" % rt.group(0) if rt else ""))
+    # request input -> variable -> command / code sink (the one-line webshell, written in two lines)
+    if "webshell" not in ids and re.search(SUPERGLOBAL, code):
+        for vm in re.finditer(r"\$(\w+)\s*=\s*(?:@\s*)?(?:(?:" + DECODER + r"|trim|stripslashes)\s*\(\s*)*" + SUPERGLOBAL, code, re.I):
+            v = re.escape(vm.group(1))
+            sm = re.search(r"(?:\b(?:exec|shell_exec|system|passthru|popen|proc_open|eval|assert|create_function)\s*\(\s*"
+                           r"(?:['\"][^'\"]*['\"]\s*,\s*)?|`)\s*\$%s\b|\$%s\s*\(" % (v, v), code[vm.end():vm.end() + 3000], re.I)
+            if sm:
+                n = line_of(vm.end() + sm.start())
+                add("CRITICAL", "webshell", "Webshell (request input executed)",
+                    "Request input stored in $%s reaches %s" % (vm.group(1), sm.group(0).strip()[:40]), n,
+                    sm.group(0)[:80], lines[n - 1])
+                break
+    # interpreter dropper: fetch a payload, write it to a file, run that file with php / cscript / node
+    if "dropper" not in ids and net() and _G['WRITE_RE'](skel, low):
+        wv = {m.group(1) for m in re.finditer(r"file_put_contents\s*\(\s*\$(\w+)", code, re.I)}
+        for m in re.finditer(r"(?:exec|shell_exec|system|passthru|popen|proc_open)\s*\(\s*[\"'][^\n]{0,40}?"
+                             r"\b(?:php|cscript|wscript|node|bun|python3?|bash|sh)\b[^\n]{0,20}?\$(\w+)", code, re.I):
+            if m.group(1) in wv:
+                add("HIGH", "dropper", "Download & Run (dropper)",
+                    "Downloads a payload, writes it to $%s and runs it with an interpreter" % m.group(1),
+                    line_of(m.start()), m.group(0)[:120], lines[line_of(m.start()) - 1])
+                break
+    # array_map('chr', [104, 116, ...]): a string (usually the C2 host) hidden as char codes
+    for m in re.finditer(r"array_map\s*\(\s*['\"]chr['\"]\s*,\s*(?:array\s*\(|\[)\s*((?:\d{1,3}\s*,\s*){5,}\d{1,3})", code, re.I):
+        try:
+            hidden = "".join(chr(int(x)) for x in re.findall(r"\d+", m.group(1)))
+        except ValueError:
+            continue
+        if re.search(r"^[\w.-]+\.[a-z]{2,}$|https?://|/bin/|eval|system|exec", hidden, re.I) and net():
+            add("HIGH", "obfuscation", "Obfuscated Payload",
+                "Hides a string as character codes (decodes to %r) in code that talks to the network" % hidden[:60],
+                line_of(m.start()), m.group(0)[:80], lines[line_of(m.start()) - 1])
+            break
     # obfuscation: encoded dangerous names / hex strings / chr chains / blobs feeding a dynamic call
     strong_dyn = "eval_use" in ids or "create_function" in ids or _G['CALLER_RE'](skel, low) or _G['DYN_EXEC_RE'](skel, low)
     dyn = strong_dyn or _G['DYN_CALL_RE'](skel, low)
