@@ -51,13 +51,22 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 REPO = os.environ.get("PACKAGIST_AUDIT_REPO", "https://repo.packagist.org").rstrip("/")
 SCAN_EXT = (".php", ".phtml", ".inc", ".module", ".php5", ".php7", ".phps")
 MAX_FILE = 1500000      # bytes; larger files are generated data tables - skipped
 MAX_TOTAL = 24000000    # bytes of text scanned per package
 MAX_ZIP = 150000000     # bytes downloaded per dist
+JS_HEAD = 65536         # bytes read from a shipped .js (only to spot an obfuscated payload a script runs)
+# javascript-obfuscator output: _0x-prefixed hex identifiers everywhere
+JS_OBF_RE = re.compile(r"\b_0x[0-9a-f]{4,6}\b")
+# a shipped script named in a string literal of code that runs unasked
+SHIPPED_SCRIPT_RE = re.compile(r"['\"/]([\w.-]+\.(?:sh|bash))['\"]")
+# shell: fetch, mark executable, run the downloaded file by variable
+SH_DL_RE = re.compile(r"\b(?:curl|wget)\b[^\n]*(?:-o|-O|>)", re.I)
+SH_RUN_VAR_RE = re.compile(r"^\s*(?:exec\s+|nohup\s+)?\"?\$\{?\w+\}?\"?\s+[\"$\w./-]+|^\s*exec\s+\"?\$", re.M)
+JS_RUNTIME_RE = re.compile(r"oven-sh/bun/releases|bun\.sh/install|nodejs\.org/dist/|deno\.land/install|github\.com/denoland/deno/releases", re.I)
 SKIP_DIR = re.compile(r"(?:^|/)(?:tests?|Tests?|spec|specs|examples?|Examples?|docs?|Docs?|fixtures?|Fixtures?|"
                       r"stubs?|Stubs?|benchmarks?|Benchmarks?|\.github|vendor|node_modules)/")
 # test harnesses and fixtures outside a tests/ dir: run-tests.php, ruleset-test.inc, FooTest.php
@@ -627,6 +636,12 @@ def _scan_text(text, path, findings, info, ctx, kind="php", ptype=""):
             (blob or "decode_use" in ids or net()):
         add("CRITICAL" if ctx in ESCALATING else "HIGH", "dropper", "Download/Unpack & Execute (dropper)",
             "Fetches or decodes a payload, writes it, marks it executable and runs it")
+    if kind == "shell" and "dropper" not in ids and SH_DL_RE.search(code) and _G['CHMOD_RE'](code, low) \
+            and SH_RUN_VAR_RE.search(code):
+        rt = JS_RUNTIME_RE.search(code)
+        add("HIGH", "dropper", "Download & Execute (dropper)",
+            "Shell script downloads a file, marks it executable and runs it%s" % (
+                " (fetches a JavaScript runtime: %s)" % rt.group(0) if rt else ""))
     # obfuscation: encoded dangerous names / hex strings / chr chains / blobs feeding a dynamic call
     strong_dyn = "eval_use" in ids or "create_function" in ids or _G['CALLER_RE'](skel, low) or _G['DYN_EXEC_RE'](skel, low)
     dyn = strong_dyn or _G['DYN_CALL_RE'](skel, low)
@@ -801,6 +816,36 @@ def scan_package(files, label="", exec_only=False):
     cmds = [c for v in scripts.values() for c in _as_list(v) if isinstance(c, str) and not re.match(r"^\s*@?[\w\\]+::\w+\s*$", c)]
     if cmds:
         _scan_text("\n".join(cmds), "composer.json#scripts", findings, info, "root-script", "shell", ptype)
+    by_base = {}
+    for p in files:
+        by_base.setdefault(p.rsplit("/", 1)[-1], []).append(p)
+    for path, c in list(ctx.items()):
+        if c not in ESCALATING or not path.endswith(SCAN_EXT):
+            continue
+        text = files.get(path, "")
+        if not EXEC_RE.search(text):
+            continue
+        for m in SHIPPED_SCRIPT_RE.finditer(text):
+            for sp in by_base.get(m.group(1), []):
+                if sp not in ctx:
+                    ctx[sp] = c
+                    summary.setdefault("shipped_scripts", []).append(sp)
+                    n = text.count("\n", 0, m.start()) + 1
+                    findings.append(_item("MEDIUM", "runs_shipped_script", "Runs a Shipped Script",
+                                          "Code that %s executes %s from the package" % (CTX_NOTE[c], sp),
+                                          path, n, m.group(0), ""))
+    for path, c in list(ctx.items()):
+        if not path.endswith(".sh"):
+            continue
+        for m in re.finditer(r"([\w.-]+\.js)\b", files.get(path, "")):
+            for jp in by_base.get(m.group(1), []):
+                head = files.get(jp, "")
+                if len(JS_OBF_RE.findall(head[:JS_HEAD])) >= 50:
+                    findings.append(_item("CRITICAL", "obfuscated_js_payload", "Obfuscated JavaScript Payload",
+                                          "%s (which %s) runs %s, an obfuscated (javascript-obfuscator) script" % (
+                                              path, CTX_NOTE.get(c, "runs as a composer script"), jp),
+                                          path, 0, m.group(1), ""))
+                    break
     total = 0
     phars = []
     for path in sorted(files, key=lambda p: (p not in ctx, p)):
@@ -1032,6 +1077,10 @@ def files_from_zip(data):
             if name.endswith(".phar"):
                 out[name] = ""
                 continue
+            if name.endswith(".js") and name.count("/") <= 2 and not SKIP_DIR.search(name):
+                with zf.open(i) as fh:
+                    out[name] = fh.read(JS_HEAD).decode("utf-8", "replace")
+                continue
             if i.file_size > MAX_FILE:
                 continue
             if name != "composer.json" and not name.endswith(SCAN_EXT + (".sh",)):
@@ -1049,6 +1098,13 @@ def files_from_dir(root):
             rel = os.path.relpath(p, root).replace(os.sep, "/")
             if fn.endswith(".phar"):
                 out[rel] = ""
+                continue
+            if fn.endswith(".js") and rel.count("/") <= 2 and not SKIP_DIR.search(rel):
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        out[rel] = fh.read(JS_HEAD)
+                except OSError:
+                    pass
                 continue
             if rel != "composer.json" and not fn.endswith(SCAN_EXT + (".sh",)):
                 continue
