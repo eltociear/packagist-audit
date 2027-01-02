@@ -51,7 +51,49 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-__version__ = "0.2.2"
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
+__version__ = "0.2.3"
 
 REPO = os.environ.get("PACKAGIST_AUDIT_REPO", "https://repo.packagist.org").rstrip("/")
 SCAN_EXT = (".php", ".phtml", ".inc", ".module", ".php5", ".php7", ".phps")
@@ -64,13 +106,13 @@ JS_OBF_RE = re.compile(r"\b_0x[0-9a-f]{4,6}\b")
 # a shipped script named in a string literal of code that runs unasked
 SHIPPED_SCRIPT_RE = re.compile(r"['\"/]([\w.-]+\.(?:sh|bash))['\"]")
 # shell: fetch, mark executable, run the downloaded file by variable
-SH_DL_RE = re.compile(r"\b(?:curl|wget)\b[^\n]*(?:-o|-O|>)", re.I)
-SH_RUN_VAR_RE = re.compile(r"^\s*(?:exec\s+|nohup\s+)?\"?\$\{?\w+\}?\"?\s+[\"$\w./-]+|^\s*exec\s+\"?\$", re.M)
+SH_DL_RE = _rx(r"\b(?:curl|wget)\b[^\n]*(?:-o|-O|>)", re.I)
+SH_RUN_VAR_RE = _rx(r"^\s*(?:exec\s+|nohup\s+)?\"?\$\{?\w+\}?\"?\s+[\"$\w./-]+|^\s*exec\s+\"?\$", re.M)
 JS_RUNTIME_RE = re.compile(r"oven-sh/bun/releases|bun\.sh/install|nodejs\.org/dist/|deno\.land/install|github\.com/denoland/deno/releases", re.I)
 SKIP_DIR = re.compile(r"(?:^|/)(?:tests?|Tests?|spec|specs|examples?|Examples?|docs?|Docs?|fixtures?|Fixtures?|"
                       r"stubs?|Stubs?|benchmarks?|Benchmarks?|\.github|vendor|node_modules)/")
 # test harnesses and fixtures outside a tests/ dir: run-tests.php, ruleset-test.inc, FooTest.php
-SKIP_NAME = re.compile(r"(?:^|/)(?:(?i:(?:[^/]*[-_.])?tests?(?:[-_.][^/]*)?\.(?:php|inc|phpt))|[^/]+Test\.(?:php|inc))$")
+SKIP_NAME = _rx(r"(?:^|/)(?:(?i:(?:[^/]*[-_.])?tests?(?:[-_.][^/]*)?\.(?:php|inc|phpt))|[^/]+Test\.(?:php|inc))$")
 
 # ---------------------------------------------------------------------------
 # Building blocks
@@ -260,7 +302,7 @@ PATTERNS = {
 SEVERITY_SCORE = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
 SEV_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0, "SAFE": 0}
 DEMOTE = {"CRITICAL": "HIGH", "HIGH": "MEDIUM", "MEDIUM": "LOW", "LOW": "INFO", "INFO": "INFO"}
-_COMPILED = [(sev, pg, [re.compile(rx, re.IGNORECASE if pg["id"] not in ("secret_env",) else 0) for rx in pg["regexes"]])
+_COMPILED = [(sev, pg, [_rx(rx, re.IGNORECASE if pg["id"] not in ("secret_env",) else 0) for rx in pg["regexes"]])
              for sev, groups in PATTERNS.items() for pg in groups]
 _ALL_NEEDLES = sorted({n for _, pg, _ in _COMPILED for n in pg["needles"]}, key=len, reverse=True)
 _NEEDLE_RE = re.compile("|".join(re.escape(n) for n in _ALL_NEEDLES))
@@ -270,7 +312,7 @@ EXFIL_RE = re.compile(EXFIL_HOST, re.I)
 FREE_RE = re.compile(FREE_HOST, re.I)
 RAWIP_RE = re.compile(RAW_IP_URL, re.I)
 CHECKSUM_RE = re.compile(CHECKSUM, re.I)
-CHMOD_RE = re.compile(_NB + r"chmod\s*\(\s*[^,\n]+,\s*0?[0-7]*[1357][0-7]{0,2}\s*\)|chmod\s+\+?[0-7]*x|chmod\s+[0-7]*[1357][0-7]{2}\b", re.I)
+CHMOD_RE = _rx(_NB + r"chmod\s*\(\s*[^,\n]+,\s*0?[0-7]*[1357][0-7]{0,2}\s*\)|chmod\s+\+?[0-7]*x|chmod\s+[0-7]*[1357][0-7]{2}\b", re.I)
 WRITE_RE = re.compile(_NB + r"(?:file_put_contents|fwrite|fputs|copy|move_uploaded_file|stream_copy_to_stream)\s*\(", re.I)
 DYN_EXEC_RE = re.compile(_NB + r"(?:exec|shell_exec|system|passthru|popen|proc_open|pcntl_exec)\s*\(\s*(?:escapeshellarg\s*\(\s*|escapeshellcmd\s*\(\s*)?\$", re.I)
 SOCK_RE = re.compile(_NB + r"(?:fsockopen|pfsockopen|stream_socket_client|socket_connect)\s*\(", re.I)
@@ -502,7 +544,7 @@ def _encoded_name_hits(code):
         if joined in DANGEROUS_FN:
             hits.append((m.start(), "split string forming %s()" % joined))
     # junk-character padding stripped at runtime: f("z", "", "zbazsze64"."_zdzeczodze") (Godzilla shells)
-    for jm in re.finditer(r"\(\s*['\"]([^'\"\n]{1,3})['\"]\s*,\s*['\"]{2}\s*,\s*((?:['\"]\w{1,40}['\"]\s*\.?\s*){1,6})\)", code):
+    for jm in re.finditer(r"\(\s{0,40}['\"]([^'\"\n]{1,3})['\"]\s{0,40},\s{0,40}['\"]{2}\s{0,40},\s{0,40}((?:['\"]\w{1,40}['\"]\s{0,40}\.?\s{0,40}){1,6})\)", code):
         cand = "".join(_PIECE_RE.findall(jm.group(2))).replace(jm.group(1), "").lower()
         if cand in DANGEROUS_FN or cand in ("str_replace", "create_function", "assert"):
             hits.append((jm.start(), "padded string forming %s() (strips %r)" % (cand, jm.group(1))))
@@ -661,8 +703,8 @@ def _scan_text(text, path, findings, info, ctx, kind="php", ptype=""):
     if "webshell" not in ids and re.search(SUPERGLOBAL, code):
         for vm in re.finditer(r"\$(\w+)\s*=\s*(?:@\s*)?(?:(?:" + DECODER + r"|trim|stripslashes)\s*\(\s*)*" + SUPERGLOBAL, code, re.I):
             v = re.escape(vm.group(1))
-            sm = re.search(r"(?:\b(?:exec|shell_exec|system|passthru|popen|proc_open|eval|assert|create_function)\s*\(\s*"
-                           r"(?:['\"][^'\"]*['\"]\s*,\s*)?|`)\s*\$%s\b|\$%s\s*\(" % (v, v), code[vm.end():vm.end() + 3000], re.I)
+            sm = re.search(r"(?:\b(?:exec|shell_exec|system|passthru|popen|proc_open|eval|assert|create_function)\s{0,40}\(\s{0,40}"
+                           r"(?:['\"][^'\"]*['\"]\s{0,40},\s{0,40})?|`)\s{0,40}\$%s\b|\$%s\s{0,40}\(" % (v, v), code[vm.end():vm.end() + 3000], re.I)
             if sm:
                 n = line_of(vm.end() + sm.start())
                 add("CRITICAL", "webshell", "Webshell (request input executed)",
@@ -841,7 +883,7 @@ def exec_contexts(files, comp):
                 p = resolve_class(m.group(1), auto, files)
                 if p and p not in ctx:
                     ctx[p] = "root-script"
-            for m in re.finditer(r"(?:@php|php|bash|sh)\s+(?:-\w+\s+)*([\w./-]+\.(?:php|sh))", c):
+            for m in re.finditer(r"(?:@php|php|bash|sh)\s{1,40}(?:-\w+\s{1,40})*([\w./-]+\.(?:php|sh))", c):
                 p = _norm(m.group(1))
                 if p in files and p not in ctx:
                     ctx[p] = "root-script"
@@ -885,7 +927,7 @@ def scan_package(files, label="", exec_only=False):
     for path, c in list(ctx.items()):
         if not path.endswith(".sh"):
             continue
-        for m in re.finditer(r"([\w.-]+\.js)\b", files.get(path, "")):
+        for m in re.finditer(r"(?<![\w.-])([\w.-]+\.js)\b", files.get(path, "")):
             for jp in by_base.get(m.group(1), []):
                 head = files.get(jp, "")
                 if len(JS_OBF_RE.findall(head[:JS_HEAD])) >= 50:
@@ -939,9 +981,10 @@ def _summarise(findings, info, label):
 
 def scan(content, label="<text>", ctx="plugin"):
     """Scan a bare string. Treated as install-time (plugin) code by default - the conservative case."""
+    content = _unpad(content)
     findings, info = [], []
     kind = "php" if "<?" in content else "shell"
-    if kind == "shell" and re.search(r"\$\w+\s*=|\w+\s*\(.*\)\s*;", content):
+    if kind == "shell" and re.search(r"\$\w+\s{0,40}=|\w\s{0,40}\([^\n]{0,300}\)\s{0,40};", content):
         content = "<?php " + content
         kind = "php"
     _scan_text(content, label, findings, info, ctx, kind)
@@ -1127,13 +1170,13 @@ def files_from_zip(data):
                 continue
             if name.endswith(".js") and name.count("/") <= 2 and not SKIP_DIR.search(name):
                 with zf.open(i) as fh:
-                    out[name] = fh.read(JS_HEAD).decode("utf-8", "replace")
+                    out[name] = _text(fh.read(JS_HEAD))
                 continue
             if i.file_size > MAX_FILE:
                 continue
             if name != "composer.json" and not name.endswith(SCAN_EXT + (".sh",)):
                 continue
-            out[name] = zf.read(i).decode("utf-8", "replace")
+            out[name] = _text(zf.read(i))
     return out
 
 
@@ -1149,8 +1192,8 @@ def files_from_dir(root):
                 continue
             if fn.endswith(".js") and rel.count("/") <= 2 and not SKIP_DIR.search(rel):
                 try:
-                    with open(p, encoding="utf-8", errors="replace") as fh:
-                        out[rel] = fh.read(JS_HEAD)
+                    with open(p, "rb") as fh:
+                        out[rel] = _text(fh.read(JS_HEAD))
                 except OSError:
                     pass
                 continue
@@ -1159,8 +1202,8 @@ def files_from_dir(root):
             try:
                 if os.path.getsize(p) > MAX_FILE:
                     continue
-                with open(p, encoding="utf-8", errors="replace") as fh:
-                    out[rel] = fh.read()
+                with open(p, "rb") as fh:
+                    out[rel] = _text(fh.read())
             except OSError:
                 pass
     return out
@@ -1257,7 +1300,7 @@ def _local_targets(a, exec_only):
         return [(a, (lambda p=a: scan_package(files_from_dir(os.path.dirname(p) or "."), p, exec_only)))]
     if a.endswith(".zip"):
         return [(a, (lambda p=a: scan_package(files_from_zip(open(p, "rb").read()), p, exec_only)))]
-    return [(a, (lambda p=a: scan(open(p, encoding="utf-8", errors="replace").read(), p, None)))]
+    return [(a, (lambda p=a: scan(_text(open(p, "rb").read()), p, None)))]
 
 
 def main(argv=None):
